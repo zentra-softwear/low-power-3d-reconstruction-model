@@ -26,6 +26,12 @@ dependencies = [
 [project.optional-dependencies]
 mac = [
     "mlx>=0.18.0",
+    "transformers>=4.44.0",
+    "safetensors>=0.4.0",
+]
+highres = [
+    "transformers>=4.44.0",
+    "safetensors>=0.4.0",
 ]
 dev = [
     "pytest>=8.0.0",

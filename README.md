@@ -45,11 +45,14 @@ python scripts/benchmark_mac.py
 
 ### 3. Reconstruir un modelo 3D desde 1 o varias imágenes
 ```bash
-# Modo 1 imagen
+# Modo 1 imagen ALTA RESOLUCIÓN (fotos reales complejas -> 100k+ vértices + textura PBR 1K en .glb)
+aether3d reconstruct --images examples/test_images/complex_vintage_camera.jpg --output outputs/camera_hd.glb --highres
+
+# Modo 1 imagen ligero (HOWL + Pixel-Snap)
 aether3d reconstruct --images foto_frontal.png --output outputs/objeto.glb --quant int4
 
-# Modo multi-imagen (hiper-preciso)
-aether3d reconstruct --images vista1.png vista2.png vista3.png vista4.png --output outputs/objeto_hd.glb
+# Modo multi-imagen (hiper-preciso desde varios ángulos)
+aether3d reconstruct --images vista1.png vista2.png vista3.png vista4.png --output outputs/objeto_4v.glb
 ```
 > **Modo Híbrido Zero-Shot:** Si no pasas `--checkpoint`, AETHER-3D activa automáticamente su motor híbrido de **Visual-Hull Diferenciable + Pixel-Aligned Surface Snap + Retro-Proyección RGB**, permitiéndote generar mallas `.glb` reales en tu Mac desde el primer día. Cuando entrenes o cargues un checkpoint destilado (`--checkpoint checkpoints/aether.pt`), el flujo neuronal de 4 pasos predice también las zonas ocluidas y el PBR intrínseco completo.
 

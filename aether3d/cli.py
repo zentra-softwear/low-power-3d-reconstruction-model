@@ -64,6 +64,26 @@ def _cmd_benchmark(args: argparse.Namespace) -> None:
 
 
 def _cmd_reconstruct(args: argparse.Namespace) -> None:
+    if args.highres and len(args.images) == 1:
+        from aether3d.geometry.highres_reconstruct import reconstruct_highres_single_image
+
+        res_hr = reconstruct_highres_single_image(
+            image_path=args.images[0],
+            output_path=args.output,
+            grid_res=args.grid_res,
+            device=detect_best_device(),
+        )
+        summary = {
+            "mode": "highres_depth_sculpted_v0.3",
+            "output_path": str(res_hr.export_path),
+            "vertices": len(res_hr.mesh.vertices),
+            "faces": len(res_hr.mesh.faces),
+            "glb_mb": round(res_hr.export_path.stat().st_size / (1024 * 1024), 2) if res_hr.export_path else 0.0,
+            "timings_sec": {k: round(v, 3) for k, v in res_hr.timings_sec.items()},
+        }
+        print(json.dumps(summary, indent=2))
+        return
+
     cfg = AetherConfig.from_yaml(args.config) if args.config else AetherConfig()
     cfg.quantization = QuantizationConfig(mode=args.quant)
     cfg.refinement.steps = args.refine_steps
@@ -74,6 +94,7 @@ def _cmd_reconstruct(args: argparse.Namespace) -> None:
         output_path=args.output,
     )
     summary = {
+        "mode": "neural_howl_pixel_snap",
         "output_path": str(res.export_path),
         "vertices": len(res.mesh.vertices),
         "faces": len(res.mesh.faces),
@@ -138,6 +159,8 @@ def main() -> None:
     p_rec.add_argument("--checkpoint", type=str, default=None, help="Optional trained checkpoint .pt path.")
     p_rec.add_argument("--quant", type=str, default="int4", choices=["fp32", "int4", "bitnet158"])
     p_rec.add_argument("--refine-steps", type=int, default=35, help="Pixel-Aligned Snap iterations.")
+    p_rec.add_argument("--highres", action="store_true", help="Use v0.3 High-Res Depth-Sculpted 1K PBR mode (single real photo).")
+    p_rec.add_argument("--grid-res", type=int, default=320, help="Surface grid resolution for --highres mode (default: 320).")
     p_rec.set_defaults(func=_cmd_reconstruct)
 
     p_train = sub.add_parser("train-demo", help="Run a fast zero-download distillation + QAT smoke test.")
