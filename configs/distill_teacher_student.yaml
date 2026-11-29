@@ -1,0 +1,27 @@
+# AETHER-3D Teacher-Student Rectified Flow + QAT Distillation Config
+training:
+  seed: 42
+  epochs: 50
+  batch_size: 8
+  learning_rate: 3.0e-4
+  weight_decay: 1.0e-2
+  grad_clip: 1.0
+  warmup_steps: 200
+  save_dir: "checkpoints/aether3d_distill"
+
+distillation:
+  # Teacher-Student consistency flow distillation
+  use_rectified_flow: true
+  consistency_weight: 0.5
+  wavelet_l1_weight: 1.0
+  sdf_eikonal_weight: 0.1
+  pbr_ggx_weight: 0.5
+  qat_start_epoch: 10      # Enable BitNet 1.58-bit / INT4 Quantization-Aware Training
+  qat_mode: "bitnet158"
+
+dataset:
+  mode: "procedural"       # Switch to "objaverse_latents" when distilling from TRELLIS/Hunyuan3D teacher
+  num_samples: 256
+  num_views: 4
+  image_size: 128
+  sdf_res: 32

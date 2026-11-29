@@ -1,0 +1,156 @@
+"""Command-line interface for AETHER-3D."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from pathlib import Path
+
+import torch
+
+from aether3d.config import AetherConfig, ModelConfig, QuantizationConfig
+from aether3d.core.quantization import model_memory_report, quantize_model_linear_layers
+from aether3d.engine.device import detect_best_device, hardware_summary
+from aether3d.engine.pipeline import Aether3DPipeline
+from aether3d.models.aether_model import AETHER3DModel
+from aether3d.training.dataset import Procedural3DDataset
+from aether3d.training.distill import AetherDistillationTrainer
+
+
+def _cmd_info(_args: argparse.Namespace) -> None:
+    print(json.dumps(hardware_summary(), indent=2))
+
+
+def _cmd_benchmark(args: argparse.Namespace) -> None:
+    cfg = AetherConfig.from_yaml(args.config) if args.config else AetherConfig()
+    device = detect_best_device()
+    print(f"AETHER-3D Benchmark | Device: {device} | Mode: {args.quant}")
+
+    model_fp32 = AETHER3DModel(cfg.model)
+    fp32_rep = model_memory_report(model_fp32)
+
+    model = AETHER3DModel(cfg.model)
+    if args.quant != "fp32":
+        quantize_model_linear_layers(model, mode=args.quant, group_size=cfg.quantization.group_size)
+    model = model.to(device).eval()
+    q_rep = model_memory_report(model)
+
+    dummy_imgs = torch.rand(1, args.views, 3, cfg.model.image_size, cfg.model.image_size, device=device)
+    # Warmup
+    with torch.no_grad():
+        _ = model.generate(dummy_imgs, num_steps=cfg.model.flow_steps)
+
+    t0 = time.perf_counter()
+    with torch.no_grad():
+        out = model.generate(dummy_imgs, num_steps=cfg.model.flow_steps)
+    elapsed = time.perf_counter() - t0
+
+    howl = model.compress_sdf_to_howl(out["medium_sdf"]).compression_stats()
+    result = {
+        "device": str(device),
+        "views": args.views,
+        "flow_steps": cfg.model.flow_steps,
+        "quant_mode": args.quant,
+        "total_params": int(fp32_rep["total_params"]),
+        "fp32_ram_mb": round(fp32_rep["ram_mb"], 2),
+        "quantized_ram_mb": round(q_rep["ram_mb"], 2),
+        "bitnet_packed_mb": round(q_rep["bitnet_packed_mb"], 2),
+        "neural_latency_sec": round(elapsed, 3),
+        "howl_compression_ratio": round(howl["compression_ratio"], 2),
+        "howl_active_node_ratio": round(howl["active_node_ratio"], 4),
+    }
+    print(json.dumps(result, indent=2))
+
+
+def _cmd_reconstruct(args: argparse.Namespace) -> None:
+    cfg = AetherConfig.from_yaml(args.config) if args.config else AetherConfig()
+    cfg.quantization = QuantizationConfig(mode=args.quant)
+    cfg.refinement.steps = args.refine_steps
+
+    pipeline = Aether3DPipeline(cfg=cfg, checkpoint_path=args.checkpoint)
+    res = pipeline.reconstruct_files(
+        image_paths=args.images,
+        output_path=args.output,
+    )
+    summary = {
+        "output_path": str(res.export_path),
+        "vertices": len(res.mesh.vertices),
+        "faces": len(res.mesh.faces),
+        "timings_sec": {k: round(v, 3) for k, v in res.timings_sec.items()},
+        "howl_compression_ratio": round(res.howl_stats["compression_ratio"], 2),
+        "model_ram_mb": round(res.memory_stats["ram_mb"], 2),
+    }
+    print(json.dumps(summary, indent=2))
+
+
+def _cmd_train_demo(args: argparse.Namespace) -> None:
+    cfg = ModelConfig(
+        coarse_res=8,
+        medium_res=16,
+        fine_res=32,
+        image_size=64,
+        vision_dim=64,
+        latent_dim=64,
+        ssm_state_dim=16,
+        num_layers=2,
+        cross_attn_every=2,
+        num_heads=4,
+    )
+    model = AETHER3DModel(cfg)
+    dataset = Procedural3DDataset(
+        num_samples=args.samples,
+        num_views=2,
+        image_size=cfg.image_size,
+        medium_res=cfg.medium_res,
+    )
+    trainer = AetherDistillationTrainer(model=model, lr=1e-3)
+    history = trainer.fit(
+        dataset=dataset,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        qat_start_epoch=max(2, args.epochs // 2) if args.qat else None,
+        save_path=args.save_path,
+    )
+    print(json.dumps({"history": history, "saved_to": str(args.save_path)}, indent=2))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="aether3d",
+        description="AETHER-3D: Ultra-low-power local 3D reconstruction for Apple Silicon.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_info = sub.add_parser("info", help="Show host hardware and Apple MLX/MPS availability.")
+    p_info.set_defaults(func=_cmd_info)
+
+    p_bench = sub.add_parser("benchmark", help="Benchmark memory footprint and inference latency.")
+    p_bench.add_argument("--config", type=str, default=None, help="Path to YAML config.")
+    p_bench.add_argument("--quant", type=str, default="int4", choices=["fp32", "int4", "bitnet158"])
+    p_bench.add_argument("--views", type=int, default=1, help="Number of input views (1 or N).")
+    p_bench.set_defaults(func=_cmd_benchmark)
+
+    p_rec = sub.add_parser("reconstruct", help="Reconstruct a 3D mesh (.glb/.obj) from 1 or N images.")
+    p_rec.add_argument("--images", nargs="+", required=True, help="1 or more input image paths.")
+    p_rec.add_argument("--output", type=str, required=True, help="Output path (.glb, .obj, .ply).")
+    p_rec.add_argument("--config", type=str, default=None, help="Optional YAML config path.")
+    p_rec.add_argument("--checkpoint", type=str, default=None, help="Optional trained checkpoint .pt path.")
+    p_rec.add_argument("--quant", type=str, default="int4", choices=["fp32", "int4", "bitnet158"])
+    p_rec.add_argument("--refine-steps", type=int, default=35, help="Pixel-Aligned Snap iterations.")
+    p_rec.set_defaults(func=_cmd_reconstruct)
+
+    p_train = sub.add_parser("train-demo", help="Run a fast zero-download distillation + QAT smoke test.")
+    p_train.add_argument("--samples", type=int, default=16)
+    p_train.add_argument("--epochs", type=int, default=3)
+    p_train.add_argument("--batch-size", type=int, default=4)
+    p_train.add_argument("--qat", action="store_true", help="Enable BitNet 1.58-bit QAT mid-training.")
+    p_train.add_argument("--save-path", type=str, default="checkpoints/demo_aether3d.pt")
+    p_train.set_defaults(func=_cmd_train_demo)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

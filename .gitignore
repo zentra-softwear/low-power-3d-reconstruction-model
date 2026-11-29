@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+
+# Model weights & outputs
+checkpoints/
+outputs/
+*.pt
+*.pth
+*.safetensors
+*.npz
+*.glb
+*.obj
+*.ply
+*.usdz
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/

@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aether3d"
+version = "0.1.0"
+description = "AETHER-3D: Ultra-low-power, high-precision local 3D reconstruction using Sparse Wavelet Octrees, Hilbert-Curve SSMs, 1-4 Step Rectified Flow, and Differentiable Pixel-Snapping for Apple Silicon."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+    { name = "Zentra Software" }
+]
+dependencies = [
+    "torch>=2.2.0",
+    "numpy>=1.26.0",
+    "scipy>=1.11.0",
+    "pillow>=10.0.0",
+    "trimesh>=4.0.0",
+    "scikit-image>=0.22.0",
+    "pyyaml>=6.0",
+    "tqdm>=4.66.0",
+]
+
+[project.optional-dependencies]
+mac = [
+    "mlx>=0.18.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+aether3d = "aether3d.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["aether3d*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"

@@ -1,0 +1,42 @@
+# AETHER-3D — Configuration tuned for Apple Silicon 16GB Unified Memory
+model:
+  name: "aether3d-nano-16gb"
+  # Octree / Wavelet representation
+  coarse_res: 16           # Level 0 dense topology (16^3 = 4096 cells, ~300-500 active)
+  medium_res: 32           # Level 1 sparse wavelet refinement
+  fine_res: 64             # Level 2 local SDF + PBR micro-detail (expandable to 256^3)
+  wavelet_threshold: 0.015 # Active surface pruning threshold
+  surface_band: 0.18       # SDF narrow band around surface
+
+  # Vision Encoder (1 to N images with Plücker ray conditioning)
+  image_size: 256
+  vision_dim: 256
+  patch_size: 16
+
+  # Hilbert-Mamba-2 3D Backbone (O(N) linear complexity)
+  latent_dim: 256
+  ssm_state_dim: 32
+  num_layers: 6
+  cross_attn_every: 2
+  num_heads: 4
+
+  # Rectified Flow Generation
+  flow_steps: 4            # 1-to-4 step Consistency Rectified Flow
+  pbr_channels: 8          # 3 albedo + 1 roughness + 1 metallic + 3 tangent normal
+
+quantization:
+  mode: "int4"             # Options: "fp32", "int4", "bitnet158"
+  group_size: 64
+
+refinement:
+  enabled: true
+  steps: 35                # Differentiable Pixel-Aligned Surface Snap iterations
+  lr: 0.04
+  silhouette_weight: 2.0
+  photometric_weight: 0.5
+  eikonal_weight: 0.1
+  smoothness_weight: 0.15
+
+runtime:
+  prefer_mlx: true         # Auto-use Apple MLX on macOS Apple Silicon when installed
+  max_memory_gb: 3.5
