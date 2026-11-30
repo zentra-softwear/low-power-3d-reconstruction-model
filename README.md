@@ -45,11 +45,11 @@ python scripts/benchmark_mac.py
 
 ### 3. Reconstruir un modelo 3D desde 1 o varias imágenes
 ```bash
-# Modo 1 imagen ALTA RESOLUCIÓN (fotos reales complejas -> 100k+ vértices + textura PBR 1K en .glb)
-aether3d reconstruct --images examples/test_images/complex_vintage_camera.jpg --output outputs/camera_hd.glb --highres
+# Modo 360° REAL (RECOMENDADO — reconstruye costados ocultos y espalda 180°, HOWL 320³ ~25× + INT4 ~510 MB + Fusión 1K)
+aether3d reconstruct --images examples/test_images/complex_vintage_camera.jpg --output outputs/camera_360.glb --360 --mc-res 320
 
-# Modo 1 imagen ligero (HOWL + Pixel-Snap)
-aether3d reconstruct --images foto_frontal.png --output outputs/objeto.glb --quant int4
+# Modo 1 imagen relieve ultra-rápido (Depth-Anything-V2 ~98 MB + textura PBR 1K embebida)
+aether3d reconstruct --images examples/test_images/complex_vintage_camera.jpg --output outputs/camera_hd.glb --highres
 
 # Modo multi-imagen (hiper-preciso desde varios ángulos)
 aether3d reconstruct --images vista1.png vista2.png vista3.png vista4.png --output outputs/objeto_4v.glb

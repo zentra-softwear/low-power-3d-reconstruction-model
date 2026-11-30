@@ -64,24 +64,44 @@ def estimate_monocular_depth(
         return (0.65 * radial + 0.35 * (1.0 - lum)).astype(np.float32)
 
 
+@lru_cache(maxsize=1)
+def _load_rembg_session(model_name: str = "u2netp"):
+    """Lazy-load ultra-lightweight (~4.7 MB) salient object segmentation model."""
+    import rembg
+
+    return rembg.new_session(model_name)
+
+
 def extract_clean_foreground_mask(
     image: Image.Image,
     depth_map: np.ndarray | None = None,
     bg_color_tol: float = 0.14,
+    use_salient_model: bool = True,
 ) -> np.ndarray:
-    """Shadow-aware border-seeded foreground segmentation returning boolean mask [H, W].
+    """Universal foreground segmentation returning boolean mask [H, W].
 
-    Combines:
-      1. Border color flood-fill (handles white/studio backgrounds cleanly)
-      2. Low-saturation studio shadow suppression (removes soft gray floor shadows)
-      3. Depth discontinuity fusion (protects bright specular highlights on the object
-         while rejecting distant floor/background pixels)
-      4. Morphological hole filling + largest connected component cleanup
+    Works on white-on-white studio objects (e.g. white sneaker soles) AND
+    cluttered real-world photos via ultra-lightweight salient segmentation
+    (u2netp ~4.7 MB), with graceful offline fallback to depth-aware flood-fill.
     """
     if image.mode == "RGBA":
         alpha = np.asarray(image)[..., 3]
         if alpha.min() < 250:
             return alpha > 127
+
+    if use_salient_model:
+        try:
+            import rembg
+
+            session = _load_rembg_session("isnet-general-use")
+            rgba_out = rembg.remove(image.convert("RGB"), session=session)
+            alpha = np.asarray(rgba_out)[..., 3]
+            fg = alpha > 120
+            if fg.sum() > 0.01 * fg.size:
+                fg = ndimage.binary_fill_holes(fg)
+                return fg
+        except Exception:
+            pass
 
     rgb = np.asarray(image.convert("RGB"), dtype=np.float32) / 255.0
     H, W, _ = rgb.shape
@@ -105,16 +125,28 @@ def extract_clean_foreground_mask(
         is_studio_shadow = (lum > 0.52) & (sat < 0.055)
         is_bg_candidate = is_bg_candidate | is_studio_shadow
 
-    # Fuse depth cue: foreground objects are closer than the background floor
+    # Fuse depth cue + edge barrier: protects white-on-white objects (e.g. white sneaker midsoles!)
     if depth_map is not None:
         border_depth = np.concatenate(
             [depth_map[0, :], depth_map[-1, :], depth_map[:, 0], depth_map[:, -1]],
             axis=0,
         )
         bg_depth_p90 = float(np.percentile(border_depth, 90))
-        # Strong foreground depth overrides bright specular highlights on the object
-        strong_fg_depth = depth_map > (bg_depth_p90 + 0.18)
-        is_bg_candidate = is_bg_candidate & (~strong_fg_depth)
+        fg_depth_p95 = float(np.percentile(depth_map, 95))
+        depth_span = max(fg_depth_p95 - bg_depth_p90, 0.10)
+        # Adaptive foreground depth protection: preserves even rear white surfaces of the object
+        strong_fg_depth = depth_map > (bg_depth_p90 + max(0.055, 0.14 * depth_span))
+
+        # Depth & luminance gradient barrier prevents flood-fill from leaking across crisp object outlines
+        gx_d = ndimage.sobel(depth_map, axis=1)
+        gy_d = ndimage.sobel(depth_map, axis=0)
+        depth_grad = np.hypot(gx_d, gy_d)
+        gx_l = ndimage.sobel(lum, axis=1)
+        gy_l = ndimage.sobel(lum, axis=0)
+        lum_grad = np.hypot(gx_l, gy_l)
+        edge_barrier = (depth_grad > 0.04) | (lum_grad > 0.22)
+
+        is_bg_candidate = is_bg_candidate & (~strong_fg_depth) & (~edge_barrier)
 
     # Flood-fill background strictly from the image borders so interior highlights stay foreground
     seeds = np.zeros((H, W), dtype=bool)

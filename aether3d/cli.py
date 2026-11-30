@@ -64,6 +64,28 @@ def _cmd_benchmark(args: argparse.Namespace) -> None:
 
 
 def _cmd_reconstruct(args: argparse.Namespace) -> None:
+    if args.mode_360 and len(args.images) == 1:
+        from aether3d.engine.neural_360 import reconstruct_360_single_image
+
+        res_360 = reconstruct_360_single_image(
+            image_path=args.images[0],
+            output_path=args.output,
+            mc_resolution=args.mc_res,
+            quantize_int4=(args.quant != "fp32"),
+            device=detect_best_device(),
+        )
+        summary = {
+            "mode": "aether3d_v0.4_true_360_neural",
+            "output_path": str(res_360.export_path),
+            "vertices": len(res_360.mesh.vertices),
+            "faces": len(res_360.mesh.faces),
+            "glb_mb": round(res_360.export_path.stat().st_size / (1024 * 1024), 2) if res_360.export_path else 0.0,
+            "model_ram_mb": round(res_360.memory_stats["ram_mb"], 2),
+            "timings_sec": {k: round(v, 3) for k, v in res_360.timings_sec.items()},
+        }
+        print(json.dumps(summary, indent=2))
+        return
+
     if args.highres and len(args.images) == 1:
         from aether3d.geometry.highres_reconstruct import reconstruct_highres_single_image
 
@@ -161,6 +183,8 @@ def main() -> None:
     p_rec.add_argument("--refine-steps", type=int, default=35, help="Pixel-Aligned Snap iterations.")
     p_rec.add_argument("--highres", action="store_true", help="Use v0.3 High-Res Depth-Sculpted 1K PBR mode (single real photo).")
     p_rec.add_argument("--grid-res", type=int, default=320, help="Surface grid resolution for --highres mode (default: 320).")
+    p_rec.add_argument("--360", dest="mode_360", action="store_true", help="Use v0.4 True 360-Degree Coherent Neural 3D mode (reconstructs unseen sides & back!).")
+    p_rec.add_argument("--mc-res", type=int, default=256, help="Marching Cubes resolution for --360 mode (default: 256).")
     p_rec.set_defaults(func=_cmd_reconstruct)
 
     p_train = sub.add_parser("train-demo", help="Run a fast zero-download distillation + QAT smoke test.")
