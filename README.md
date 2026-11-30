@@ -56,6 +56,9 @@ aether3d reconstruct --images examples/test_images/complex_vintage_camera.jpg --
 
 # Modo multi-imagen (hiper-preciso desde varios ángulos)
 aether3d reconstruct --images vista1.png vista2.png vista3.png vista4.png --output outputs/objeto_4v.glb
+
+# App Web 3D Local (arrastrar y soltar foto + visor 3D PBR Three.js en vivo)
+aether3d studio --port 7860
 ```
 > **Modo Híbrido Zero-Shot:** Si no pasas `--checkpoint`, AETHER-3D activa automáticamente su motor híbrido de **Visual-Hull Diferenciable + Pixel-Aligned Surface Snap + Retro-Proyección RGB**, permitiéndote generar mallas `.glb` reales en tu Mac desde el primer día. Cuando entrenes o cargues un checkpoint destilado (`--checkpoint checkpoints/aether.pt`), el flujo neuronal de 4 pasos predice también las zonas ocluidas y el PBR intrínseco completo.
 

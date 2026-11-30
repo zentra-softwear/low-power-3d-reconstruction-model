@@ -90,7 +90,12 @@ def prepare_canonical_foreground(
 
 @lru_cache(maxsize=2)
 def _load_neural_360_model(quantize_int4: bool = True, device_str: str = "cpu"):
-    """Load and optionally INT4-quantize the 360-degree 3D foundation backbone."""
+    """Load and optionally INT4-quantize the 360-degree 3D foundation backbone (with disk cache)."""
+    if quantize_int4:
+        from aether3d.engine.int4_cache import load_or_build_int4_tsr
+
+        return load_or_build_int4_tsr(device_str=device_str)
+
     from aether3d.third_party.tsr.system import TSR
 
     model = TSR.from_pretrained(
@@ -99,9 +104,6 @@ def _load_neural_360_model(quantize_int4: bool = True, device_str: str = "cpu"):
         weight_name="model.ckpt",
     )
     model.renderer.set_chunk_size(8192)
-    if quantize_int4:
-        # Quantize the heavy 16-layer Transformer backbone to packed INT4 (saves ~1 GB RAM!)
-        quantize_model_linear_layers(model.backbone, mode="int4", group_size=64)
     model.to(device_str)
     model.eval()
     return model

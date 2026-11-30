@@ -38,21 +38,49 @@ class BakedPBRResult:
     stats: dict[str, float]
 
 
+def _compute_vertex_ambient_occlusion(mesh: trimesh.Trimesh) -> np.ndarray:
+    """Fast 3D geometric cavity/curvature Ambient Occlusion per vertex [N] in [0.35, 1.0].
+
+    Concave crevices (lens ring grooves, dial recesses, visor slits, lace channels)
+    receive realistic darkening in the glTF 2.0 ORM Red channel.
+    """
+    verts = np.asarray(mesh.vertices, dtype=np.float32)
+    nrms = np.asarray(mesh.vertex_normals, dtype=np.float32)
+    edges = mesh.edges_unique
+    if len(edges) == 0:
+        return np.ones(len(verts), dtype=np.float32)
+
+    # Compute neighbor average position per vertex via fast vectorized bincount
+    counts = np.bincount(edges.ravel(), minlength=len(verts)).astype(np.float32)
+    counts = np.maximum(counts, 1.0)
+    nbr_sum = np.zeros_like(verts)
+    np.add.at(nbr_sum, edges[:, 0], verts[edges[:, 1]])
+    np.add.at(nbr_sum, edges[:, 1], verts[edges[:, 0]])
+    laplacian = (nbr_sum / counts[:, None]) - verts  # points inward on convex, outward on concave
+
+    # Positive dot(laplacian, normal) => concave cavity => darker AO
+    mean_edge = float(np.linalg.norm(verts[edges[:, 0]] - verts[edges[:, 1]], axis=-1).mean()) + 1e-6
+    concavity = (laplacian * nrms).sum(axis=-1) / mean_edge
+    ao = np.clip(1.0 - np.clip(concavity * 0.85, 0.0, 0.65), 0.35, 1.0)
+    return ao.astype(np.float32)
+
+
 def _rasterize_uv_attributes(
     uvs: np.ndarray,
     faces: np.ndarray,
     verts: np.ndarray,
     v_nrms: np.ndarray,
     v_cols: np.ndarray,
+    v_ao: np.ndarray,
     tex_size: int = 1024,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Fast vectorized barycentric rasterization of 3D position, normal, and neural color into UV space."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Fast vectorized barycentric rasterization of 3D position, normal, color, and AO into UV space."""
     pos_map = np.zeros((tex_size, tex_size, 3), dtype=np.float32)
     nrm_map = np.zeros((tex_size, tex_size, 3), dtype=np.float32)
     col_map = np.zeros((tex_size, tex_size, 3), dtype=np.float32)
+    ao_map = np.ones((tex_size, tex_size), dtype=np.float32)
     valid_mask = np.zeros((tex_size, tex_size), dtype=bool)
 
-    # Convert UVs [0, 1] -> pixel coords (u -> x right, v -> y up -> row = (1-v)*(S-1))
     u_px = uvs[:, 0] * (tex_size - 1)
     v_px = (1.0 - uvs[:, 1]) * (tex_size - 1)
 
@@ -65,25 +93,27 @@ def _rasterize_uv_attributes(
     ymin = np.clip(np.floor(np.minimum(np.minimum(p0y, p1y), p2y)).astype(np.int32), 0, tex_size - 1)
     ymax = np.clip(np.ceil(np.maximum(np.maximum(p0y, p1y), p2y)).astype(np.int32), 0, tex_size - 1)
 
-    # Precompute inverse barycentric denominator
     denom = (p1y - p2y) * (p0x - p2x) + (p2x - p1x) * (p0y - p2y)
-    valid_tris = np.where(np.abs(denom) > 1e-6)[0]
+    valid_tri_mask = np.abs(denom) > 1e-6
 
-    for fi in valid_tris:
+    # Vectorized fast-path for tiny triangles (<= 2x2 px bbox) — handles majority of high-poly triangles in 1 op!
+    tiny_mask = valid_tri_mask & ((xmax - xmin) <= 1) & ((ymax - ymin) <= 1)
+    tiny_idx = np.where(tiny_mask)[0]
+    if len(tiny_idx) > 0:
+        tf = faces[tiny_idx]
+        cx = np.clip(np.round((p0x[tiny_idx] + p1x[tiny_idx] + p2x[tiny_idx]) * (1.0 / 3.0)).astype(np.int32), 0, tex_size - 1)
+        cy = np.clip(np.round((p0y[tiny_idx] + p1y[tiny_idx] + p2y[tiny_idx]) * (1.0 / 3.0)).astype(np.int32), 0, tex_size - 1)
+        pos_map[cy, cx] = (verts[tf[:, 0]] + verts[tf[:, 1]] + verts[tf[:, 2]]) * (1.0 / 3.0)
+        nrm_map[cy, cx] = (v_nrms[tf[:, 0]] + v_nrms[tf[:, 1]] + v_nrms[tf[:, 2]]) * (1.0 / 3.0)
+        col_map[cy, cx] = (v_cols[tf[:, 0]] + v_cols[tf[:, 1]] + v_cols[tf[:, 2]]) * (1.0 / 3.0)
+        ao_map[cy, cx] = (v_ao[tf[:, 0]] + v_ao[tf[:, 1]] + v_ao[tf[:, 2]]) * (1.0 / 3.0)
+        valid_mask[cy, cx] = True
+
+    # Exact barycentric rasterization for larger triangles
+    large_idx = np.where(valid_tri_mask & (~tiny_mask))[0]
+    for fi in large_idx:
         x0, x1 = int(xmin[fi]), int(xmax[fi])
         y0, y1 = int(ymin[fi]), int(ymax[fi])
-        if x1 < x0 or y1 < y0:
-            continue
-
-        # Fast path for single-pixel / tiny triangles (very common on high-poly 320^3 meshes!)
-        if x0 == x1 and y0 == y1:
-            f0, f1, f2 = faces[fi]
-            pos_map[y0, x0] = (verts[f0] + verts[f1] + verts[f2]) * (1.0 / 3.0)
-            nrm_map[y0, x0] = (v_nrms[f0] + v_nrms[f1] + v_nrms[f2]) * (1.0 / 3.0)
-            col_map[y0, x0] = (v_cols[f0] + v_cols[f1] + v_cols[f2]) * (1.0 / 3.0)
-            valid_mask[y0, x0] = True
-            continue
-
         xs = np.arange(x0, x1 + 1, dtype=np.float32)[None, :]
         ys = np.arange(y0, y1 + 1, dtype=np.float32)[:, None]
 
@@ -97,39 +127,55 @@ def _rasterize_uv_attributes(
             continue
 
         ry, rx = np.where(inside)
-        ty = y0 + ry
-        tx = x0 + rx
-        bw0 = w0[ry, rx, None]
-        bw1 = w1[ry, rx, None]
-        bw2 = w2[ry, rx, None]
+        ty, tx = y0 + ry, x0 + rx
+        bw0, bw1, bw2 = w0[ry, rx], w1[ry, rx], w2[ry, rx]
 
         f0, f1, f2 = faces[fi]
-        pos_map[ty, tx] = bw0 * verts[f0] + bw1 * verts[f1] + bw2 * verts[f2]
-        nrm_map[ty, tx] = bw0 * v_nrms[f0] + bw1 * v_nrms[f1] + bw2 * v_nrms[f2]
-        col_map[ty, tx] = bw0 * v_cols[f0] + bw1 * v_cols[f1] + bw2 * v_cols[f2]
+        pos_map[ty, tx] = bw0[:, None] * verts[f0] + bw1[:, None] * verts[f1] + bw2[:, None] * verts[f2]
+        nrm_map[ty, tx] = bw0[:, None] * v_nrms[f0] + bw1[:, None] * v_nrms[f1] + bw2[:, None] * v_nrms[f2]
+        col_map[ty, tx] = bw0[:, None] * v_cols[f0] + bw1[:, None] * v_cols[f1] + bw2[:, None] * v_cols[f2]
+        ao_map[ty, tx] = bw0 * v_ao[f0] + bw1 * v_ao[f1] + bw2 * v_ao[f2]
         valid_mask[ty, tx] = True
 
-    # Normalize interpolated normals
     nrm_len = np.linalg.norm(nrm_map, axis=-1, keepdims=True)
     nrm_map = np.where(nrm_len > 1e-6, nrm_map / np.maximum(nrm_len, 1e-6), nrm_map)
-    return pos_map, nrm_map, col_map, valid_mask
+    return pos_map, nrm_map, col_map, ao_map, valid_mask
 
 
-def _synthesize_pbr_maps(
-    albedo_f32: np.ndarray,
-    vis_map: np.ndarray,
-    valid_mask: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Synthesize per-texel glTF MetallicRoughness map and Tangent-Space Normal Map."""
+def _delight_albedo(albedo_f32: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Specular De-Lighting: neutralizes harsh white studio glares in BaseColor.
+
+    Returns:
+        (delit_albedo, specular_energy_map)
+    """
     lum = 0.299 * albedo_f32[..., 0] + 0.587 * albedo_f32[..., 1] + 0.114 * albedo_f32[..., 2]
     cmax = albedo_f32.max(axis=-1)
     cmin = albedo_f32.min(axis=-1)
     sat = (cmax - cmin) / np.maximum(cmax, 1e-4)
 
-    # Warm gold/brass/copper metallic detector + bright steel/chrome specular detector
+    # Harsh studio specular glares have very high luminance + low saturation
+    spec_glare = np.clip((lum - 0.78) * 3.5, 0.0, 1.0) * np.clip(1.0 - sat * 2.5, 0.0, 1.0)
+    # Softly pull blown-out white glare toward local chromatic base color
+    local_base = ndimage.gaussian_filter(albedo_f32, sigma=(4.0, 4.0, 0.0))
+    delit = np.clip(albedo_f32 * (1.0 - 0.45 * spec_glare[..., None]) + local_base * (0.45 * spec_glare[..., None]), 0.0, 1.0)
+    return delit, spec_glare
+
+
+def _synthesize_pbr_maps(
+    albedo_f32: np.ndarray,
+    ao_map: np.ndarray,
+    spec_glare: np.ndarray,
+    vis_map: np.ndarray,
+    valid_mask: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Synthesize glTF 2.0 ORM map (R=AO, G=Roughness, B=Metallic) and Tangent-Space Normal Map."""
+    lum = 0.299 * albedo_f32[..., 0] + 0.587 * albedo_f32[..., 1] + 0.114 * albedo_f32[..., 2]
+    cmax = albedo_f32.max(axis=-1)
+    cmin = albedo_f32.min(axis=-1)
+    sat = (cmax - cmin) / np.maximum(cmax, 1e-4)
+
     is_warm_metal = (albedo_f32[..., 0] > albedo_f32[..., 2] * 1.25) & (lum > 0.28) & (sat > 0.22)
     is_bright_metal = (lum > 0.62) & (sat < 0.28)
-    # Local specular variance indicates glossy/metallic finish
     lum_local_std = np.sqrt(
         np.maximum(ndimage.uniform_filter(lum * lum, size=5) - ndimage.uniform_filter(lum, size=5) ** 2, 0.0)
     )
@@ -140,19 +186,22 @@ def _synthesize_pbr_maps(
     )
     metallic = np.clip(ndimage.gaussian_filter(metal_score, sigma=1.2), 0.04, 0.90)
 
-    # Roughness: inverse of metallic + high roughness on dark matte leather/suede/fabric
-    roughness = np.clip(0.78 - 0.52 * metallic - 0.15 * np.clip(lum - 0.5, 0.0, 0.5), 0.15, 0.88)
+    # Move specular glare energy into lower roughness (shinier response under dynamic lights!)
+    roughness = np.clip(
+        0.78 - 0.50 * metallic - 0.28 * spec_glare - 0.12 * np.clip(lum - 0.5, 0.0, 0.5),
+        0.12,
+        0.88,
+    )
 
-    # glTF 2.0 MetallicRoughness packing: R = unused(0), G = Roughness, B = Metallic
-    mr_rgb = np.zeros_like(albedo_f32)
-    mr_rgb[..., 0] = 0.0
-    mr_rgb[..., 1] = roughness
-    mr_rgb[..., 2] = metallic
+    # glTF 2.0 ORM packing: R = Ambient Occlusion, G = Roughness, B = Metallic
+    orm_rgb = np.zeros_like(albedo_f32)
+    orm_rgb[..., 0] = np.clip(ndimage.gaussian_filter(ao_map, sigma=0.8), 0.30, 1.0)
+    orm_rgb[..., 1] = roughness
+    orm_rgb[..., 2] = metallic
 
-    # Tangent-Space Normal Map from crisp 1K high-frequency luminance gradients
     gx = ndimage.sobel(lum, axis=1)
     gy = ndimage.sobel(lum, axis=0)
-    strength = 1.6 * (0.25 + 0.75 * vis_map) * valid_mask.astype(np.float32)
+    strength = 1.75 * (0.25 + 0.75 * vis_map) * valid_mask.astype(np.float32)
     nx = np.clip(-gx * strength, -0.75, 0.75)
     ny = np.clip(gy * strength, -0.75, 0.75)
     nz = np.sqrt(np.clip(1.0 - nx * nx - ny * ny, 0.15, 1.0))
@@ -160,7 +209,7 @@ def _synthesize_pbr_maps(
     n_vec /= np.linalg.norm(n_vec, axis=-1, keepdims=True) + 1e-8
     normal_rgb = np.clip(n_vec * 0.5 + 0.5, 0.0, 1.0)
 
-    return mr_rgb, normal_rgb
+    return orm_rgb, normal_rgb
 
 
 def _dilate_atlas(img_f32: np.ndarray, valid_mask: np.ndarray, radius: int = 12) -> np.ndarray:
@@ -183,13 +232,12 @@ def bake_studio_pbr_atlas(
     tex_size: int = 1024,
     target_faces: int | None = None,
 ) -> BakedPBRResult:
-    """Unwrap mesh with xatlas and bake 1K BaseColor + MetallicRoughness + Normal PBR maps."""
+    """Unwrap mesh with xatlas and bake 1K/2K De-Lit BaseColor + ORM (AO/Rough/Metal) + Normal PBR maps."""
     import xatlas
 
     work_mesh = mesh.copy()
     v_cols = neural_vertex_colors.copy()
 
-    # Optional clean decimation if requested (e.g. game-ready low-poly with 1K baked normal map)
     if target_faces is not None and len(work_mesh.faces) > target_faces:
         try:
             work_mesh = work_mesh.simplify_quadric_decimation(face_count=target_faces)
@@ -201,26 +249,29 @@ def bake_studio_pbr_atlas(
     verts_orig = np.asarray(work_mesh.vertices, dtype=np.float32)
     faces_orig = np.asarray(work_mesh.faces, dtype=np.int32)
     nrms_orig = np.asarray(work_mesh.vertex_normals, dtype=np.float32)
+    ao_orig = _compute_vertex_ambient_occlusion(work_mesh)
 
     # 1. Fast non-overlapping UV atlas generation via xatlas
     vmapping, indices, uvs = xatlas.parametrize(verts_orig, faces_orig)
     verts_uv = verts_orig[vmapping]
     nrms_uv = nrms_orig[vmapping]
     cols_uv = v_cols[vmapping]
+    ao_uv = ao_orig[vmapping]
     faces_uv = indices.astype(np.int32)
     uvs = uvs.astype(np.float32)
 
-    # 2. Rasterize 3D positions, normals, and neural 360° colors into 1024x1024 UV space
-    pos_map, nrm_map, neural_col_map, valid_mask = _rasterize_uv_attributes(
+    # 2. Vectorized rasterization of 3D positions, normals, AO, and neural 360° colors into UV space
+    pos_map, nrm_map, neural_col_map, ao_map, valid_mask = _rasterize_uv_attributes(
         uvs=uvs,
         faces=faces_uv,
         verts=verts_uv,
         v_nrms=nrms_uv,
         v_cols=cols_uv,
+        v_ao=ao_uv,
         tex_size=tex_size,
     )
 
-    # 3. Align virtual camera to input photo and project EVERY visible 1K UV texel!
+    # 3. Align virtual camera to input photo and project EVERY visible UV texel!
     pose = align_camera_to_photo(work_mesh, fg_mask)
     valid_ys, valid_xs = np.where(valid_mask)
     valid_pts = pos_map[valid_ys, valid_xs]
@@ -230,7 +281,6 @@ def bake_studio_pbr_atlas(
     u = (xc - pose["cu_m"]) * pose["scale"] + pose["cu_t"]
     v = (yc - pose["cv_m"]) * pose["scale"] + pose["cv_t"]
 
-    # High-res 384x384 Z-buffer for crisp occlusion visibility
     z_res = 384
     px_z = np.clip((u * (z_res - 1)).astype(np.int32), 0, z_res - 1)
     py_z = np.clip(((1.0 - v) * (z_res - 1)).astype(np.int32), 0, z_res - 1)
@@ -247,19 +297,19 @@ def bake_studio_pbr_atlas(
     in_frame = (u >= 0.0) & (u <= 1.0) & (v >= 0.0) & (v <= 1.0)
     vis_w = facing_w * not_occluded.astype(np.float32) * in_frame.astype(np.float32)
 
-    # Sample crisp 1K photo with foreground border dilation
-    photo_1k = photo_rgb.convert("RGB").resize((1024, 1024), Image.Resampling.LANCZOS)
-    mask_1k = np.asarray(
-        Image.fromarray((fg_mask.astype(np.uint8) * 255)).resize((1024, 1024), Image.Resampling.BILINEAR)
+    photo_hi = photo_rgb.convert("RGB").resize((tex_size, tex_size), Image.Resampling.LANCZOS)
+    mask_hi = np.asarray(
+        Image.fromarray((fg_mask.astype(np.uint8) * 255)).resize((tex_size, tex_size), Image.Resampling.BILINEAR)
     ) > 127
-    rgb_arr = np.asarray(photo_1k, dtype=np.uint8)
-    _, nearest = ndimage.distance_transform_edt(~mask_1k, return_indices=True)
+    rgb_arr = np.asarray(photo_hi, dtype=np.uint8)
+    _, nearest = ndimage.distance_transform_edt(~mask_hi, return_indices=True)
     rgb_dilated = rgb_arr[nearest[0], nearest[1]].astype(np.float32) / 255.0
 
-    fx = np.clip(u * 1023.0, 0.0, 1023.0)
-    fy = np.clip((1.0 - v) * 1023.0, 0.0, 1023.0)
+    max_idx = float(tex_size - 1)
+    fx = np.clip(u * max_idx, 0.0, max_idx)
+    fy = np.clip((1.0 - v) * max_idx, 0.0, max_idx)
     x0, y0 = np.floor(fx).astype(np.int32), np.floor(fy).astype(np.int32)
-    x1, y1 = np.minimum(x0 + 1, 1023), np.minimum(y0 + 1, 1023)
+    x1, y1 = np.minimum(x0 + 1, tex_size - 1), np.minimum(y0 + 1, tex_size - 1)
     wx, wy = (fx - x0)[..., None], (fy - y0)[..., None]
     sampled_photo = (
         rgb_dilated[y0, x0] * (1.0 - wx) * (1.0 - wy)
@@ -268,7 +318,6 @@ def bake_studio_pbr_atlas(
         + rgb_dilated[y1, x1] * wx * wy
     )
 
-    # Seamless color-transfer calibration for unseen neural back/side texels
     neural_valid = neural_col_map[valid_ys, valid_xs]
     strong_vis = vis_w > 0.5
     neural_cal = neural_valid.copy()
@@ -287,20 +336,22 @@ def bake_studio_pbr_atlas(
     albedo_atlas[valid_ys, valid_xs] = blended
     vis_atlas[valid_ys, valid_xs] = vis_w
 
-    # Dilate seams outward
+    # Specular De-Lighting + Seam Dilation + True glTF 2.0 ORM (AO + Roughness + Metallic) + Normal Map
     albedo_atlas = _dilate_atlas(albedo_atlas, valid_mask, radius=14)
-    mr_atlas, normal_atlas = _synthesize_pbr_maps(albedo_atlas, vis_atlas, valid_mask)
-    mr_atlas = _dilate_atlas(mr_atlas, valid_mask, radius=14)
+    albedo_delit, spec_glare = _delight_albedo(albedo_atlas)
+    orm_atlas, normal_atlas = _synthesize_pbr_maps(albedo_delit, ao_map, spec_glare, vis_atlas, valid_mask)
+    orm_atlas = _dilate_atlas(orm_atlas, valid_mask, radius=14)
     normal_atlas = _dilate_atlas(normal_atlas, valid_mask, radius=14)
 
-    albedo_img = Image.fromarray((np.clip(albedo_atlas, 0, 1) * 255).astype(np.uint8), mode="RGB")
-    mr_img = Image.fromarray((np.clip(mr_atlas, 0, 1) * 255).astype(np.uint8), mode="RGB")
+    albedo_img = Image.fromarray((np.clip(albedo_delit, 0, 1) * 255).astype(np.uint8), mode="RGB")
+    orm_img = Image.fromarray((np.clip(orm_atlas, 0, 1) * 255).astype(np.uint8), mode="RGB")
     normal_img = Image.fromarray((np.clip(normal_atlas, 0, 1) * 255).astype(np.uint8), mode="RGB")
 
-    # Assemble final glTF 2.0 Multi-Map PBR Trimesh!
+    # glTF 2.0 ORM: share orm_img for both metallicRoughnessTexture (G/B) and occlusionTexture (R)!
     pbr_mat = trimesh.visual.material.PBRMaterial(
         baseColorTexture=albedo_img,
-        metallicRoughnessTexture=mr_img,
+        metallicRoughnessTexture=orm_img,
+        occlusionTexture=orm_img,
         normalTexture=normal_img,
         metallicFactor=1.0,
         roughnessFactor=1.0,
@@ -318,7 +369,7 @@ def bake_studio_pbr_atlas(
     return BakedPBRResult(
         mesh=baked_mesh,
         albedo_map=albedo_img,
-        metallic_roughness_map=mr_img,
+        metallic_roughness_map=orm_img,
         normal_map=normal_img,
         stats=stats,
     )

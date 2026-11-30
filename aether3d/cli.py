@@ -197,6 +197,11 @@ def main() -> None:
     p_train.add_argument("--save-path", type=str, default="checkpoints/demo_aether3d.pt")
     p_train.set_defaults(func=_cmd_train_demo)
 
+    p_studio = sub.add_parser("studio", help="Launch local interactive 3D Web Studio (Three.js PBR viewer).")
+    p_studio.add_argument("--host", type=str, default="127.0.0.1")
+    p_studio.add_argument("--port", type=int, default=7860)
+    p_studio.set_defaults(func=lambda a: __import__("aether3d.studio.server", fromlist=["run_studio_server"]).run_studio_server(host=a.host, port=a.port))
+
     args = parser.parse_args()
     args.func(args)
 
