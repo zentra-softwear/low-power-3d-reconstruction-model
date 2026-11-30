@@ -188,8 +188,11 @@ def reconstruct_360_single_image(
             enhance_pbr_albedo,
         )
 
+        from aether3d.geometry.symmetry_transfer import bilateral_mesh_sharpen
+
         t0 = time.perf_counter()
         mesh, v_cols, removed_islands = clean_floating_components(mesh, min_face_ratio=0.03)
+        mesh = bilateral_mesh_sharpen(mesh, iterations=2, strength=0.22)
         howl_stats["removed_floating_islands"] = float(removed_islands)
         timings["cleanup_sec"] = time.perf_counter() - t0
 

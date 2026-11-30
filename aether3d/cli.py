@@ -64,6 +64,30 @@ def _cmd_benchmark(args: argparse.Namespace) -> None:
 
 
 def _cmd_reconstruct(args: argparse.Namespace) -> None:
+    if args.mode_v2 and len(args.images) >= 1:
+        from aether3d.engine.generative_3d import reconstruct_generative_3d
+
+        res_v2 = reconstruct_generative_3d(
+            image_path=args.images[0],
+            output_path=args.output,
+            num_inference_steps=5,
+            octree_resolution=args.mc_res,
+            quantize_int4=(args.quant != "fp32"),
+            bake_pbr_uv=args.bake_pbr,
+            device=detect_best_device(),
+        )
+        summary = {
+            "mode": "aether3d_v2.0_generative_flow_dit",
+            "output_path": str(res_v2.export_path),
+            "vertices": len(res_v2.mesh.vertices),
+            "faces": len(res_v2.mesh.faces),
+            "glb_mb": round(res_v2.export_path.stat().st_size / (1024 * 1024), 2) if res_v2.export_path else 0.0,
+            "dit_ram_mb": round(res_v2.memory_stats["ram_mb"], 2),
+            "timings_sec": {k: round(v, 3) for k, v in res_v2.timings_sec.items()},
+        }
+        print(json.dumps(summary, indent=2))
+        return
+
     if args.mode_360 and len(args.images) >= 1:
         from aether3d.engine.neural_360 import reconstruct_360_single_image
 
@@ -187,8 +211,9 @@ def main() -> None:
     p_rec.add_argument("--highres", action="store_true", help="Use v0.3 High-Res Depth-Sculpted 1K PBR mode (single real photo).")
     p_rec.add_argument("--grid-res", type=int, default=320, help="Surface grid resolution for --highres mode (default: 320).")
     p_rec.add_argument("--360", dest="mode_360", action="store_true", help="Use True 360-Degree Coherent Neural 3D mode (reconstructs unseen sides & back!).")
-    p_rec.add_argument("--mc-res", type=int, default=256, help="Marching Cubes resolution for --360 mode (default: 256).")
-    p_rec.add_argument("--bake-pbr", action="store_true", help="v0.9: Unwrap UVs (xatlas) & bake 1K BaseColor + MetallicRoughness + Normal PBR maps into .glb.")
+    p_rec.add_argument("--v2", dest="mode_v2", action="store_true", help="Use AETHER-3D v2.0 Generative 3D Flow-Matching DiT (Hunyuan3D-2mini-Turbo + INT4 + Harmonic 3D PBR!).")
+    p_rec.add_argument("--mc-res", type=int, default=256, help="Marching Cubes / Octree resolution (default: 256).")
+    p_rec.add_argument("--bake-pbr", action="store_true", help="Unwrap UVs (xatlas) & bake 1K De-Lit BaseColor + ORM (AO/Rough/Metal) + Normal PBR maps into .glb.")
     p_rec.set_defaults(func=_cmd_reconstruct)
 
     p_train = sub.add_parser("train-demo", help="Run a fast zero-download distillation + QAT smoke test.")

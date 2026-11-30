@@ -352,7 +352,9 @@ def bake_studio_pbr_atlas(
         )
         return sampled, vis_w, pose
 
-    # 3. Project primary view + all optional extra 360° views with cosine-squared Z-buffered fusion!
+    # 3. Project primary view + optional extra 360° views + v2.2 Arbitrary-Angle Symmetry 1K Transfer!
+    from aether3d.geometry.symmetry_transfer import find_best_symmetry_plane
+
     rgb_primary, vis_primary, pose = _project_single_view(photo_rgb, fg_mask, az_offset=None)
     accum_rgb = rgb_primary * (vis_primary ** 2)[..., None]
     accum_w = (vis_primary ** 2).copy()
@@ -367,6 +369,52 @@ def bake_studio_pbr_atlas(
             accum_w += w2
             max_vis = np.maximum(max_vis, e_vis)
             num_views_used += 1
+
+    # v2.2: Detect arbitrary rotated vertical symmetry plane & mirror 1K details onto unseen side!
+    sym_score, sym_center, sym_normal = find_best_symmetry_plane(work_mesh)
+    if (not extra_views) and sym_score > 0.35:
+        rel_pts = valid_pts - sym_center[None, :]
+        mirrored_pts = valid_pts - 2.0 * (rel_pts @ sym_normal)[:, None] * sym_normal[None, :]
+        mirrored_nrms = valid_nrms - 2.0 * (valid_nrms @ sym_normal)[:, None] * sym_normal[None, :]
+
+        xc_m, yc_m, zc_m, cam_dir_m = _project_orthographic(mirrored_pts, pose["azimuth_deg"], pose["elevation_deg"])
+        u_m = (xc_m - pose["cu_m"]) * pose["scale"] + pose["cu_t"]
+        v_m = (yc_m - pose["cv_m"]) * pose["scale"] + pose["cv_t"]
+
+        z_res = 384
+        px_zm = np.clip((u_m * (z_res - 1)).astype(np.int32), 0, z_res - 1)
+        py_zm = np.clip(((1.0 - v_m) * (z_res - 1)).astype(np.int32), 0, z_res - 1)
+        z_buf_m = np.full((z_res, z_res), -1e9, dtype=np.float32)
+        np.maximum.at(z_buf_m, (py_zm, px_zm), zc_m)
+        z_buf_ms = ndimage.maximum_filter(z_buf_m, size=3)
+
+        span_m = float(zc_m.max() - zc_m.min()) + 1e-6
+        not_occ_m = (z_buf_ms[py_zm, px_zm] - zc_m) <= (0.045 * span_m)
+        ndotv_m = (mirrored_nrms * cam_dir_m[None, :]).sum(axis=-1)
+        fac_m = np.clip((ndotv_m - 0.20) / (0.55 - 0.20), 0.0, 1.0)
+        fac_m = fac_m * fac_m * (3.0 - 2.0 * fac_m)
+        in_fr_m = (u_m >= 0.0) & (u_m <= 1.0) & (v_m >= 0.0) & (v_m <= 1.0)
+        # Only fill UNSEEN areas (1 - max_vis) weighted by symmetry confidence
+        sym_vis = fac_m * not_occ_m.astype(np.float32) * in_fr_m.astype(np.float32) * (1.0 - max_vis) * (0.85 * sym_score)
+
+        photo_hi = photo_rgb.convert("RGB").resize((tex_size, tex_size), Image.Resampling.LANCZOS)
+        mask_hi = np.asarray(
+            Image.fromarray((fg_mask.astype(np.uint8) * 255)).resize((tex_size, tex_size), Image.Resampling.BILINEAR)
+        ) > 127
+        rgb_arr = np.asarray(photo_hi, dtype=np.uint8)
+        _, nearest = ndimage.distance_transform_edt(~mask_hi, return_indices=True)
+        rgb_dil = rgb_arr[nearest[0], nearest[1]].astype(np.float32) / 255.0
+
+        max_idx = float(tex_size - 1)
+        fx_m = np.clip(u_m * max_idx, 0.0, max_idx)
+        fy_m = np.clip((1.0 - v_m) * max_idx, 0.0, max_idx)
+        x0m, y0m = np.floor(fx_m).astype(np.int32), np.floor(fy_m).astype(np.int32)
+        sym_rgb = rgb_dil[y0m, x0m]
+
+        w_sym = sym_vis ** 2
+        accum_rgb += sym_rgb * w_sym[..., None]
+        accum_w += w_sym
+        max_vis = np.maximum(max_vis, sym_vis)
 
     fused_photo = accum_rgb / np.maximum(accum_w[..., None], 1e-6)
     vis_w = np.clip(max_vis, 0.0, 1.0)
@@ -415,6 +463,7 @@ def bake_studio_pbr_atlas(
         "uv_faces": float(len(faces_uv)),
         "uv_coverage_pct": float(valid_mask.mean() * 100.0),
         "photo_covered_surface_pct": float((vis_w > 0.3).mean() * 100.0),
+        "symmetry_confidence": float(sym_score),
         "num_views_fused": float(num_views_used),
         "align_iou": float(pose["iou"]),
         "align_elevation_deg": float(pose["elevation_deg"]),

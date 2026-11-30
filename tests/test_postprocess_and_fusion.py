@@ -125,3 +125,32 @@ def test_bake_multiview_360_pbr_atlas() -> None:
     assert multi.stats["photo_covered_surface_pct"] > single.stats["photo_covered_surface_pct"] + 20.0
 
 
+def test_symmetry_and_bilateral_sharpening() -> None:
+    from aether3d.geometry.symmetry_transfer import bilateral_mesh_sharpen, measure_bilateral_symmetry
+
+    sym_mesh = trimesh.creation.box(extents=[1.0, 0.8, 0.6])
+    score = measure_bilateral_symmetry(sym_mesh)
+    assert score > 0.85
+
+    sharpened = bilateral_mesh_sharpen(sym_mesh.copy(), iterations=2, strength=0.2)
+    assert len(sharpened.vertices) == len(sym_mesh.vertices)
+
+
+def test_harmonic_3d_color_propagation() -> None:
+    from aether3d.engine.generative_3d import _anisotropic_harmonic_color_propagation
+
+    sphere = trimesh.creation.icosphere(subdivisions=2, radius=0.6)
+    yy, xx = np.mgrid[0:128, 0:128]
+    mask = ((xx - 64) ** 2 + (yy - 64) ** 2) < (42 ** 2)
+    arr = np.full((128, 128, 3), 255, dtype=np.uint8)
+    arr[mask] = [200, 150, 50]  # Warm brass
+    photo = Image.fromarray(arr, mode="RGB")
+
+    prop, pose = _anisotropic_harmonic_color_propagation(sphere, photo, mask)
+    assert prop.shape == (len(sphere.vertices), 3)
+    # Even the unseen back (z < -0.4) should smoothly inherit the warm brass hue
+    back_cols = prop[np.asarray(sphere.vertices)[:, 2] < -0.4]
+    assert back_cols[:, 0].mean() > back_cols[:, 2].mean() + 0.3
+
+
+
