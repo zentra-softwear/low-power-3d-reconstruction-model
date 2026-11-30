@@ -115,6 +115,8 @@ def reconstruct_360_single_image(
     smooth_iterations: int = 2,
     fuse_1k_texture: bool = True,
     subdivide_detail: bool = False,
+    bake_pbr_uv: bool = False,
+    tex_size: int = 1024,
     device: torch.device | None = None,
 ) -> Neural360Result:
     """Reconstruct a true 360-degree coherent 3D mesh (including unseen back & sides) from 1 photo."""
@@ -144,7 +146,7 @@ def reconstruct_360_single_image(
         scene_codes = model([prepped], device=dev_str)
     timings["triplane_inference_sec"] = time.perf_counter() - t0
 
-    # 4. HOWL Coarse-to-Fine Sparse Octree Isosurface Extraction (~15x-22x faster!)
+    # 4. HOWL Coarse-to-Fine Sparse Octree Isosurface Extraction (~15x-26x faster!)
     t0 = time.perf_counter()
     mesh, howl_stats = extract_mesh_howl_sparse(
         tsr_model=model,
@@ -169,21 +171,7 @@ def reconstruct_360_single_image(
 
     timings["mesh_extract_sec"] = time.perf_counter() - t0
 
-    # 5. AETHER-3D v0.5 Visibility-Gated 1K Photo-to-360° Texture & Micro-Relief Fusion
-    if fuse_1k_texture and len(mesh.vertices) > 0:
-        t0 = time.perf_counter()
-        mesh, v_cols, fusion_stats = fuse_1k_photo_onto_360_mesh(
-            mesh=mesh,
-            neural_vertex_colors=v_cols,
-            photo_rgb=prepped,
-            fg_mask=prepped_mask,
-            micro_relief_strength=0.004,
-            subdivide_front=subdivide_detail,
-        )
-        howl_stats.update(fusion_stats)
-        timings["texture_fusion_sec"] = time.perf_counter() - t0
-
-    # 6. AETHER-3D v0.6 Studio Post-Processing: Remove Floating Debris + Level & Ground + PBR Polish
+    # 5. Clean floating debris BEFORE UV baking or texture fusion
     if len(mesh.vertices) > 0:
         from aether3d.geometry.mesh_postprocess import (
             auto_level_and_ground,
@@ -193,15 +181,50 @@ def reconstruct_360_single_image(
 
         t0 = time.perf_counter()
         mesh, v_cols, removed_islands = clean_floating_components(mesh, min_face_ratio=0.03)
-        v_cols = enhance_pbr_albedo(v_cols, contrast=1.08, vibrance=1.12)
-        rgba = np.ones((len(v_cols), 4), dtype=np.uint8) * 255
-        rgba[:, :3] = (v_cols * 255.0).astype(np.uint8)
-        mesh.visual = trimesh.visual.ColorVisuals(mesh=mesh, vertex_colors=rgba)
+        howl_stats["removed_floating_islands"] = float(removed_islands)
+        timings["cleanup_sec"] = time.perf_counter() - t0
 
+        # 6. Branch A: True Studio 1K UV PBR Atlas Baking (BaseColor + MetallicRoughness + Normal Map)
+        if bake_pbr_uv:
+            from aether3d.geometry.pbr_baker import bake_studio_pbr_atlas
+
+            t0 = time.perf_counter()
+            baked = bake_studio_pbr_atlas(
+                mesh=mesh,
+                neural_vertex_colors=v_cols,
+                photo_rgb=prepped,
+                fg_mask=prepped_mask,
+                tex_size=tex_size,
+            )
+            mesh = baked.mesh
+            howl_stats.update(baked.stats)
+            timings["pbr_uv_bake_sec"] = time.perf_counter() - t0
+            # Sample vertex colors from baked albedo for fast preview rendering
+            u_px = np.clip((mesh.visual.uv[:, 0] * (tex_size - 1)).astype(np.int32), 0, tex_size - 1)
+            v_px = np.clip(((1.0 - mesh.visual.uv[:, 1]) * (tex_size - 1)).astype(np.int32), 0, tex_size - 1)
+            albedo_np = np.asarray(baked.albedo_map, dtype=np.float32) / 255.0
+            v_cols = albedo_np[v_px, u_px]
+        # 6. Branch B: Fast Vertex-Level 1K Photo-to-360° Fusion + Micro-Relief
+        elif fuse_1k_texture:
+            t0 = time.perf_counter()
+            mesh, v_cols, fusion_stats = fuse_1k_photo_onto_360_mesh(
+                mesh=mesh,
+                neural_vertex_colors=v_cols,
+                photo_rgb=prepped,
+                fg_mask=prepped_mask,
+                micro_relief_strength=0.004,
+                subdivide_front=subdivide_detail,
+            )
+            v_cols = enhance_pbr_albedo(v_cols, contrast=1.08, vibrance=1.12)
+            rgba = np.ones((len(v_cols), 4), dtype=np.uint8) * 255
+            rgba[:, :3] = (v_cols * 255.0).astype(np.uint8)
+            mesh.visual = trimesh.visual.ColorVisuals(mesh=mesh, vertex_colors=rgba)
+            howl_stats.update(fusion_stats)
+            timings["texture_fusion_sec"] = time.perf_counter() - t0
+
+        # 7. Auto-Level Pitch & Seat Cleanly on Studio Floor (y = 0)
         elev_deg = float(howl_stats.get("align_elevation_deg", 0.0))
         mesh = auto_level_and_ground(mesh, detected_elevation_deg=elev_deg)
-        howl_stats["removed_floating_islands"] = float(removed_islands)
-        timings["postprocess_sec"] = time.perf_counter() - t0
 
     export_file: Path | None = None
     if output_path is not None:

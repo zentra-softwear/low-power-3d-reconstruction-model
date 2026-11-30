@@ -68,3 +68,29 @@ def test_enhance_pbr_albedo_bounds() -> None:
     out = enhance_pbr_albedo(cols)
     assert out.shape == cols.shape
     assert out.min() >= 0.0 and out.max() <= 1.0
+
+
+def test_bake_studio_pbr_atlas() -> None:
+    from aether3d.geometry.pbr_baker import bake_studio_pbr_atlas
+
+    sphere = trimesh.creation.icosphere(subdivisions=2, radius=0.6)
+    neural_cols = np.full((len(sphere.vertices), 3), 0.3, dtype=np.float32)
+    img = Image.new("RGB", (128, 128), (255, 255, 255))
+    arr = np.asarray(img, dtype=np.uint8).copy()
+    yy, xx = np.mgrid[0:128, 0:128]
+    mask = ((xx - 64) ** 2 + (yy - 64) ** 2) < (42 ** 2)
+    arr[mask] = [210, 165, 55]  # Metallic gold
+    photo = Image.fromarray(arr, mode="RGB")
+
+    baked = bake_studio_pbr_atlas(
+        mesh=sphere,
+        neural_vertex_colors=neural_cols,
+        photo_rgb=photo,
+        fg_mask=mask,
+        tex_size=128,
+    )
+    assert baked.albedo_map.size == (128, 128)
+    assert baked.metallic_roughness_map.size == (128, 128)
+    assert baked.normal_map.size == (128, 128)
+    assert baked.stats["uv_coverage_pct"] > 20.0
+

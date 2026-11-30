@@ -45,7 +45,10 @@ python scripts/benchmark_mac.py
 
 ### 3. Reconstruir un modelo 3D desde 1 o varias imágenes
 ```bash
-# Modo 360° REAL (RECOMENDADO — reconstruye costados ocultos y espalda 180°, HOWL 320³ ~25× + INT4 ~510 MB + Fusión 1K)
+# Modo 360° STUDIO PBR (RECOMENDADO — 360° + Atlas UV 1K BaseColor + MetallicRoughness + Normal Map en .glb)
+aether3d reconstruct --images examples/test_images/complex_vintage_camera.jpg --output outputs/camera_pbr.glb --360 --mc-res 224 --bake-pbr
+
+# Modo 360° ULTRA-RÁPIDO (HOWL 320³ ~25× + INT4 ~510 MB + Fusión 1K por vértice)
 aether3d reconstruct --images examples/test_images/complex_vintage_camera.jpg --output outputs/camera_360.glb --360 --mc-res 320
 
 # Modo 1 imagen relieve ultra-rápido (Depth-Anything-V2 ~98 MB + textura PBR 1K embebida)

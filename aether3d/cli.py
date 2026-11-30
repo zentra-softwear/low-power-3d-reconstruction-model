@@ -72,10 +72,11 @@ def _cmd_reconstruct(args: argparse.Namespace) -> None:
             output_path=args.output,
             mc_resolution=args.mc_res,
             quantize_int4=(args.quant != "fp32"),
+            bake_pbr_uv=args.bake_pbr,
             device=detect_best_device(),
         )
         summary = {
-            "mode": "aether3d_v0.4_true_360_neural",
+            "mode": "aether3d_v0.9_studio_pbr_360" if args.bake_pbr else "aether3d_v0.8_true_360_neural",
             "output_path": str(res_360.export_path),
             "vertices": len(res_360.mesh.vertices),
             "faces": len(res_360.mesh.faces),
@@ -183,8 +184,9 @@ def main() -> None:
     p_rec.add_argument("--refine-steps", type=int, default=35, help="Pixel-Aligned Snap iterations.")
     p_rec.add_argument("--highres", action="store_true", help="Use v0.3 High-Res Depth-Sculpted 1K PBR mode (single real photo).")
     p_rec.add_argument("--grid-res", type=int, default=320, help="Surface grid resolution for --highres mode (default: 320).")
-    p_rec.add_argument("--360", dest="mode_360", action="store_true", help="Use v0.4 True 360-Degree Coherent Neural 3D mode (reconstructs unseen sides & back!).")
+    p_rec.add_argument("--360", dest="mode_360", action="store_true", help="Use True 360-Degree Coherent Neural 3D mode (reconstructs unseen sides & back!).")
     p_rec.add_argument("--mc-res", type=int, default=256, help="Marching Cubes resolution for --360 mode (default: 256).")
+    p_rec.add_argument("--bake-pbr", action="store_true", help="v0.9: Unwrap UVs (xatlas) & bake 1K BaseColor + MetallicRoughness + Normal PBR maps into .glb.")
     p_rec.set_defaults(func=_cmd_reconstruct)
 
     p_train = sub.add_parser("train-demo", help="Run a fast zero-download distillation + QAT smoke test.")

@@ -32,6 +32,7 @@ mac = [
     "omegaconf>=2.3.0",
     "rembg>=2.0.50",
     "onnxruntime>=1.18.0",
+    "xatlas>=0.0.9",
 ]
 highres = [
     "transformers>=4.44.0",
@@ -40,6 +41,7 @@ highres = [
     "omegaconf>=2.3.0",
     "rembg>=2.0.50",
     "onnxruntime>=1.18.0",
+    "xatlas>=0.0.9",
 ]
 dev = [
     "pytest>=8.0.0",
