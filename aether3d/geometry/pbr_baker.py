@@ -231,8 +231,13 @@ def bake_studio_pbr_atlas(
     fg_mask: np.ndarray,
     tex_size: int = 1024,
     target_faces: int | None = None,
+    extra_views: list[tuple[Image.Image, np.ndarray, float]] | None = None,
 ) -> BakedPBRResult:
-    """Unwrap mesh with xatlas and bake 1K/2K De-Lit BaseColor + ORM (AO/Rough/Metal) + Normal PBR maps."""
+    """Unwrap mesh with xatlas and bake 1K/2K De-Lit BaseColor + ORM (AO/Rough/Metal) + Normal PBR maps.
+
+    Supports both single-image mode and true multi-view 360-degree mode via `extra_views`
+    (list of `(photo_rgb, fg_mask, approx_azimuth_deg)` tuples).
+    """
     import xatlas
 
     work_mesh = mesh.copy()
@@ -271,52 +276,100 @@ def bake_studio_pbr_atlas(
         tex_size=tex_size,
     )
 
-    # 3. Align virtual camera to input photo and project EVERY visible UV texel!
-    pose = align_camera_to_photo(work_mesh, fg_mask)
     valid_ys, valid_xs = np.where(valid_mask)
     valid_pts = pos_map[valid_ys, valid_xs]
     valid_nrms = nrm_map[valid_ys, valid_xs]
 
-    xc, yc, zc, cam_dir = _project_orthographic(valid_pts, pose["azimuth_deg"], pose["elevation_deg"])
-    u = (xc - pose["cu_m"]) * pose["scale"] + pose["cu_t"]
-    v = (yc - pose["cv_m"]) * pose["scale"] + pose["cv_t"]
+    def _project_single_view(
+        v_img: Image.Image,
+        v_mask: np.ndarray,
+        az_offset: float | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, dict[str, float]]:
+        if az_offset is None:
+            pose = align_camera_to_photo(work_mesh, v_mask)
+        else:
+            # Fine search centered around expected turntable azimuth
+            verts_sub = verts_orig[:: max(1, len(verts_orig) // 4000)]
+            best_iou, best_az, best_el, best_proj = -1.0, az_offset, 10.0, (1.0, 0.0, 0.0, 0.5, 0.5)
+            from aether3d.geometry.texture_fusion import _silhouette_iou
 
-    z_res = 384
-    px_z = np.clip((u * (z_res - 1)).astype(np.int32), 0, z_res - 1)
-    py_z = np.clip(((1.0 - v) * (z_res - 1)).astype(np.int32), 0, z_res - 1)
-    z_buf = np.full((z_res, z_res), -1e9, dtype=np.float32)
-    np.maximum.at(z_buf, (py_z, px_z), zc)
-    z_buf_smooth = ndimage.maximum_filter(z_buf, size=3)
+            for daz in (-12.0, -6.0, 0.0, 6.0, 12.0):
+                for el in (0.0, 10.0, 20.0):
+                    xc_s, yc_s, _, _ = _project_orthographic(verts_sub, az_offset + daz, el)
+                    iou_s, proj_s = _silhouette_iou(xc_s, yc_s, v_mask, grid_size=72)
+                    if iou_s > best_iou:
+                        best_iou, best_az, best_el, best_proj = iou_s, az_offset + daz, el, proj_s
+            pose = {
+                "azimuth_deg": best_az,
+                "elevation_deg": best_el,
+                "iou": best_iou,
+                "scale": best_proj[0],
+                "cu_m": best_proj[1],
+                "cv_m": best_proj[2],
+                "cu_t": best_proj[3],
+                "cv_t": best_proj[4],
+            }
 
-    mesh_span = float(zc.max() - zc.min()) + 1e-6
-    not_occluded = (z_buf_smooth[py_z, px_z] - zc) <= (0.042 * mesh_span)
+        xc, yc, zc, cam_dir = _project_orthographic(valid_pts, pose["azimuth_deg"], pose["elevation_deg"])
+        u = (xc - pose["cu_m"]) * pose["scale"] + pose["cu_t"]
+        v = (yc - pose["cv_m"]) * pose["scale"] + pose["cv_t"]
 
-    ndotv = (valid_nrms * cam_dir[None, :]).sum(axis=-1)
-    facing_w = np.clip((ndotv - 0.14) / (0.50 - 0.14), 0.0, 1.0)
-    facing_w = facing_w * facing_w * (3.0 - 2.0 * facing_w)
-    in_frame = (u >= 0.0) & (u <= 1.0) & (v >= 0.0) & (v <= 1.0)
-    vis_w = facing_w * not_occluded.astype(np.float32) * in_frame.astype(np.float32)
+        z_res = 384
+        px_z = np.clip((u * (z_res - 1)).astype(np.int32), 0, z_res - 1)
+        py_z = np.clip(((1.0 - v) * (z_res - 1)).astype(np.int32), 0, z_res - 1)
+        z_buf = np.full((z_res, z_res), -1e9, dtype=np.float32)
+        np.maximum.at(z_buf, (py_z, px_z), zc)
+        z_buf_smooth = ndimage.maximum_filter(z_buf, size=3)
 
-    photo_hi = photo_rgb.convert("RGB").resize((tex_size, tex_size), Image.Resampling.LANCZOS)
-    mask_hi = np.asarray(
-        Image.fromarray((fg_mask.astype(np.uint8) * 255)).resize((tex_size, tex_size), Image.Resampling.BILINEAR)
-    ) > 127
-    rgb_arr = np.asarray(photo_hi, dtype=np.uint8)
-    _, nearest = ndimage.distance_transform_edt(~mask_hi, return_indices=True)
-    rgb_dilated = rgb_arr[nearest[0], nearest[1]].astype(np.float32) / 255.0
+        mesh_span = float(zc.max() - zc.min()) + 1e-6
+        not_occluded = (z_buf_smooth[py_z, px_z] - zc) <= (0.042 * mesh_span)
 
-    max_idx = float(tex_size - 1)
-    fx = np.clip(u * max_idx, 0.0, max_idx)
-    fy = np.clip((1.0 - v) * max_idx, 0.0, max_idx)
-    x0, y0 = np.floor(fx).astype(np.int32), np.floor(fy).astype(np.int32)
-    x1, y1 = np.minimum(x0 + 1, tex_size - 1), np.minimum(y0 + 1, tex_size - 1)
-    wx, wy = (fx - x0)[..., None], (fy - y0)[..., None]
-    sampled_photo = (
-        rgb_dilated[y0, x0] * (1.0 - wx) * (1.0 - wy)
-        + rgb_dilated[y0, x1] * wx * (1.0 - wy)
-        + rgb_dilated[y1, x0] * (1.0 - wx) * wy
-        + rgb_dilated[y1, x1] * wx * wy
-    )
+        ndotv = (valid_nrms * cam_dir[None, :]).sum(axis=-1)
+        facing_w = np.clip((ndotv - 0.14) / (0.50 - 0.14), 0.0, 1.0)
+        facing_w = facing_w * facing_w * (3.0 - 2.0 * facing_w)
+        in_frame = (u >= 0.0) & (u <= 1.0) & (v >= 0.0) & (v <= 1.0)
+        vis_w = facing_w * not_occluded.astype(np.float32) * in_frame.astype(np.float32)
+
+        photo_hi = v_img.convert("RGB").resize((tex_size, tex_size), Image.Resampling.LANCZOS)
+        mask_hi = np.asarray(
+            Image.fromarray((v_mask.astype(np.uint8) * 255)).resize((tex_size, tex_size), Image.Resampling.BILINEAR)
+        ) > 127
+        rgb_arr = np.asarray(photo_hi, dtype=np.uint8)
+        _, nearest = ndimage.distance_transform_edt(~mask_hi, return_indices=True)
+        rgb_dilated = rgb_arr[nearest[0], nearest[1]].astype(np.float32) / 255.0
+
+        max_idx = float(tex_size - 1)
+        fx = np.clip(u * max_idx, 0.0, max_idx)
+        fy = np.clip((1.0 - v) * max_idx, 0.0, max_idx)
+        x0, y0 = np.floor(fx).astype(np.int32), np.floor(fy).astype(np.int32)
+        x1, y1 = np.minimum(x0 + 1, tex_size - 1), np.minimum(y0 + 1, tex_size - 1)
+        wx, wy = (fx - x0)[..., None], (fy - y0)[..., None]
+        sampled = (
+            rgb_dilated[y0, x0] * (1.0 - wx) * (1.0 - wy)
+            + rgb_dilated[y0, x1] * wx * (1.0 - wy)
+            + rgb_dilated[y1, x0] * (1.0 - wx) * wy
+            + rgb_dilated[y1, x1] * wx * wy
+        )
+        return sampled, vis_w, pose
+
+    # 3. Project primary view + all optional extra 360° views with cosine-squared Z-buffered fusion!
+    rgb_primary, vis_primary, pose = _project_single_view(photo_rgb, fg_mask, az_offset=None)
+    accum_rgb = rgb_primary * (vis_primary ** 2)[..., None]
+    accum_w = (vis_primary ** 2).copy()
+    max_vis = vis_primary.copy()
+    num_views_used = 1
+
+    if extra_views:
+        for e_img, e_mask, e_az in extra_views:
+            e_rgb, e_vis, _ = _project_single_view(e_img, e_mask, az_offset=pose["azimuth_deg"] + e_az)
+            w2 = e_vis ** 2
+            accum_rgb += e_rgb * w2[..., None]
+            accum_w += w2
+            max_vis = np.maximum(max_vis, e_vis)
+            num_views_used += 1
+
+    fused_photo = accum_rgb / np.maximum(accum_w[..., None], 1e-6)
+    vis_w = np.clip(max_vis, 0.0, 1.0)
 
     neural_valid = neural_col_map[valid_ys, valid_xs]
     strong_vis = vis_w > 0.5
@@ -324,19 +377,18 @@ def bake_studio_pbr_atlas(
     if strong_vis.sum() > 200:
         src_m = neural_valid[strong_vis].mean(axis=0, keepdims=True)
         src_s = neural_valid[strong_vis].std(axis=0, keepdims=True) + 1e-4
-        tgt_m = sampled_photo[strong_vis].mean(axis=0, keepdims=True)
-        tgt_s = sampled_photo[strong_vis].std(axis=0, keepdims=True) + 1e-4
+        tgt_m = fused_photo[strong_vis].mean(axis=0, keepdims=True)
+        tgt_s = fused_photo[strong_vis].std(axis=0, keepdims=True) + 1e-4
         matched = (neural_valid - src_m) * np.clip(tgt_s / src_s, 0.65, 1.55) + tgt_m
         neural_cal = np.clip(0.35 * neural_valid + 0.65 * matched, 0.0, 1.0)
 
-    blended = np.clip(vis_w[..., None] * sampled_photo + (1.0 - vis_w[..., None]) * neural_cal, 0.0, 1.0)
+    blended = np.clip(vis_w[..., None] * fused_photo + (1.0 - vis_w[..., None]) * neural_cal, 0.0, 1.0)
 
     albedo_atlas = np.zeros((tex_size, tex_size, 3), dtype=np.float32)
     vis_atlas = np.zeros((tex_size, tex_size), dtype=np.float32)
     albedo_atlas[valid_ys, valid_xs] = blended
     vis_atlas[valid_ys, valid_xs] = vis_w
 
-    # Specular De-Lighting + Seam Dilation + True glTF 2.0 ORM (AO + Roughness + Metallic) + Normal Map
     albedo_atlas = _dilate_atlas(albedo_atlas, valid_mask, radius=14)
     albedo_delit, spec_glare = _delight_albedo(albedo_atlas)
     orm_atlas, normal_atlas = _synthesize_pbr_maps(albedo_delit, ao_map, spec_glare, vis_atlas, valid_mask)
@@ -347,7 +399,6 @@ def bake_studio_pbr_atlas(
     orm_img = Image.fromarray((np.clip(orm_atlas, 0, 1) * 255).astype(np.uint8), mode="RGB")
     normal_img = Image.fromarray((np.clip(normal_atlas, 0, 1) * 255).astype(np.uint8), mode="RGB")
 
-    # glTF 2.0 ORM: share orm_img for both metallicRoughnessTexture (G/B) and occlusionTexture (R)!
     pbr_mat = trimesh.visual.material.PBRMaterial(
         baseColorTexture=albedo_img,
         metallicRoughnessTexture=orm_img,
@@ -363,6 +414,8 @@ def bake_studio_pbr_atlas(
         "uv_vertices": float(len(verts_uv)),
         "uv_faces": float(len(faces_uv)),
         "uv_coverage_pct": float(valid_mask.mean() * 100.0),
+        "photo_covered_surface_pct": float((vis_w > 0.3).mean() * 100.0),
+        "num_views_fused": float(num_views_used),
         "align_iou": float(pose["iou"]),
         "align_elevation_deg": float(pose["elevation_deg"]),
     }

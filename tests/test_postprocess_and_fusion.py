@@ -94,3 +94,34 @@ def test_bake_studio_pbr_atlas() -> None:
     assert baked.normal_map.size == (128, 128)
     assert baked.stats["uv_coverage_pct"] > 20.0
 
+
+def test_bake_multiview_360_pbr_atlas() -> None:
+    from aether3d.geometry.pbr_baker import bake_studio_pbr_atlas
+
+    sphere = trimesh.creation.icosphere(subdivisions=2, radius=0.6)
+    neural_cols = np.full((len(sphere.vertices), 3), 0.3, dtype=np.float32)
+
+    yy, xx = np.mgrid[0:128, 0:128]
+    mask = ((xx - 64) ** 2 + (yy - 64) ** 2) < (42 ** 2)
+
+    front_arr = np.full((128, 128, 3), 255, dtype=np.uint8)
+    front_arr[mask] = [220, 50, 50]
+    back_arr = np.full((128, 128, 3), 255, dtype=np.uint8)
+    back_arr[mask] = [40, 120, 230]
+
+    front_img = Image.fromarray(front_arr, mode="RGB")
+    back_img = Image.fromarray(back_arr, mode="RGB")
+
+    single = bake_studio_pbr_atlas(sphere, neural_cols, front_img, mask, tex_size=128)
+    multi = bake_studio_pbr_atlas(
+        sphere,
+        neural_cols,
+        front_img,
+        mask,
+        tex_size=128,
+        extra_views=[(back_img, mask, 180.0)],
+    )
+    assert multi.stats["num_views_fused"] == 2.0
+    assert multi.stats["photo_covered_surface_pct"] > single.stats["photo_covered_surface_pct"] + 20.0
+
+

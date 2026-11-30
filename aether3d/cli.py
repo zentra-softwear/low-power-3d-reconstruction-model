@@ -64,19 +64,21 @@ def _cmd_benchmark(args: argparse.Namespace) -> None:
 
 
 def _cmd_reconstruct(args: argparse.Namespace) -> None:
-    if args.mode_360 and len(args.images) == 1:
+    if args.mode_360 and len(args.images) >= 1:
         from aether3d.engine.neural_360 import reconstruct_360_single_image
 
+        extra_imgs = args.images[1:] if len(args.images) > 1 else None
         res_360 = reconstruct_360_single_image(
             image_path=args.images[0],
             output_path=args.output,
             mc_resolution=args.mc_res,
             quantize_int4=(args.quant != "fp32"),
-            bake_pbr_uv=args.bake_pbr,
+            bake_pbr_uv=(args.bake_pbr or bool(extra_imgs)),
+            extra_image_paths=extra_imgs,
             device=detect_best_device(),
         )
         summary = {
-            "mode": "aether3d_v0.9_studio_pbr_360" if args.bake_pbr else "aether3d_v0.8_true_360_neural",
+            "mode": "aether3d_v1.2_multiview_360_orm_pbr" if extra_imgs else ("aether3d_v1.1_studio_orm_pbr_360" if args.bake_pbr else "aether3d_v1.1_true_360_neural"),
             "output_path": str(res_360.export_path),
             "vertices": len(res_360.mesh.vertices),
             "faces": len(res_360.mesh.faces),

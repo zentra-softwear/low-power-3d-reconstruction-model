@@ -119,9 +119,10 @@ def reconstruct_360_single_image(
     subdivide_detail: bool = False,
     bake_pbr_uv: bool = False,
     tex_size: int = 1024,
+    extra_image_paths: list[str | Path] | None = None,
     device: torch.device | None = None,
 ) -> Neural360Result:
-    """Reconstruct a true 360-degree coherent 3D mesh (including unseen back & sides) from 1 photo."""
+    """Reconstruct a true 360-degree coherent 3D mesh from 1 or N photos (front + extra turntable views)."""
     from aether3d.geometry.texture_fusion import fuse_1k_photo_onto_360_mesh
 
     timings: dict[str, float] = {}
@@ -130,10 +131,16 @@ def reconstruct_360_single_image(
     dev = device or detect_best_device()
     dev_str = str(dev)
 
-    # 1. Shadow-Free Matting & Canonical 85% Framing
+    # 1. Shadow-Free Matting & Canonical 85% Framing (primary + optional extra 360° views)
     t0 = time.perf_counter()
     pil_orig = Image.open(image_path)
     prepped, prepped_mask = prepare_canonical_foreground(pil_orig, device=dev)
+    prepped_extras: list[tuple[Image.Image, np.ndarray, float]] = []
+    if extra_image_paths:
+        total_v = 1 + len(extra_image_paths)
+        for idx, ep in enumerate(extra_image_paths, start=1):
+            e_img, e_mask = prepare_canonical_foreground(Image.open(ep), device=dev)
+            prepped_extras.append((e_img, e_mask, idx * (360.0 / total_v)))
     timings["preprocess_sec"] = time.perf_counter() - t0
 
     # 2. Load & INT4-Quantize 360-Degree Foundation Backbone
@@ -186,8 +193,8 @@ def reconstruct_360_single_image(
         howl_stats["removed_floating_islands"] = float(removed_islands)
         timings["cleanup_sec"] = time.perf_counter() - t0
 
-        # 6. Branch A: True Studio 1K UV PBR Atlas Baking (BaseColor + MetallicRoughness + Normal Map)
-        if bake_pbr_uv:
+        # 6. Branch A: True Studio 1K/2K UV ORM PBR Atlas Baking (supports 1 or N 360° views!)
+        if bake_pbr_uv or prepped_extras:
             from aether3d.geometry.pbr_baker import bake_studio_pbr_atlas
 
             t0 = time.perf_counter()
@@ -197,11 +204,11 @@ def reconstruct_360_single_image(
                 photo_rgb=prepped,
                 fg_mask=prepped_mask,
                 tex_size=tex_size,
+                extra_views=prepped_extras if prepped_extras else None,
             )
             mesh = baked.mesh
             howl_stats.update(baked.stats)
             timings["pbr_uv_bake_sec"] = time.perf_counter() - t0
-            # Sample vertex colors from baked albedo for fast preview rendering
             u_px = np.clip((mesh.visual.uv[:, 0] * (tex_size - 1)).astype(np.int32), 0, tex_size - 1)
             v_px = np.clip(((1.0 - mesh.visual.uv[:, 1]) * (tex_size - 1)).astype(np.int32), 0, tex_size - 1)
             albedo_np = np.asarray(baked.albedo_map, dtype=np.float32) / 255.0
